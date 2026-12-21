@@ -16,6 +16,19 @@
   animation: fade-in-up 0.3s ease-out forwards;
 }
 
+@keyframes pulse-slow {
+  0%, 100% {
+    opacity: 0.4;
+  }
+  50% {
+    opacity: 0.7;
+  }
+}
+
+.animate-pulse-slow {
+  animation: pulse-slow 4s ease-in-out infinite;
+}
+
 /* Animation Delays */
 .delay-1000 {
   animation-delay: 1000ms;
