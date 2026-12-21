@@ -7,6 +7,7 @@ import {
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
 import { getFirestore, collection, addDoc, updateDoc, deleteDoc, doc, query, onSnapshot, serverTimestamp } from 'firebase/firestore';
+import { parseBingoLink, formatTime } from './utils';
 
 // --- CONFIG ---
 const firebaseConfig = {
@@ -36,14 +37,6 @@ const Background = () => (
 
 const BingoCard = ({ link, onToggle, onDelete }) => {
   const isClaimed = link.claimed;
-
-  const formatTime = (timestamp) => {
-    if (!timestamp) return 'Gerade eben';
-    const date = new Date(timestamp.seconds * 1000);
-    const diffMinutes = (new Date() - date) / 1000 / 60; 
-    if (diffMinutes < 60) return `${Math.floor(diffMinutes)} min`;
-    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  };
 
   const getShortCode = (url) => {
     try {
@@ -120,7 +113,8 @@ const BingoCard = ({ link, onToggle, onDelete }) => {
                 </button>
 
                 <a 
-                    href={link.url} 
+                    href={isClaimed ? undefined : link.url}
+                    aria-disabled={isClaimed || undefined}
                     target="_blank" 
                     rel="noopener noreferrer" 
                     className={`h-11 rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition-all shadow-lg
@@ -150,12 +144,35 @@ export default function BingoExchangeApp() {
   const [links, setLinks] = useState([]);
   const [inputText, setInputText] = useState('');
   const [senderName, setSenderName] = useState(() => localStorage.getItem('bingo_username') || '');
-  const [error, setError] = useState('');
-  const [successMsg, setSuccessMsg] = useState('');
+  // Objekte statt Strings, damit dieselbe Meldung den Timer neu startet
+  const [error, setError] = useState(null);
+  const [success, setSuccess] = useState(null);
+  const [connectionError, setConnectionError] = useState('');
+  const [attempt, setAttempt] = useState(0);
+  const [submitting, setSubmitting] = useState(false);
   const [view, setView] = useState('list');
   const [loading, setLoading] = useState(true);
   const [showAll, setShowAll] = useState(false);
-  const successTimeoutRef = useRef(null);
+  const submittingRef = useRef(false);
+  const signInRef = useRef(null);
+
+  // Schon beim Einfügen erkennen, nicht erst beim Posten
+  const parsedLink = useMemo(() => parseBingoLink(inputText), [inputText]);
+
+  const showSuccess = (msg) => setSuccess({ msg });
+  const showError = (msg) => setError({ msg });
+
+  useEffect(() => {
+    if (!success) return;
+    const timer = setTimeout(() => setSuccess(null), 2500);
+    return () => clearTimeout(timer);
+  }, [success]);
+
+  useEffect(() => {
+    if (!error) return;
+    const timer = setTimeout(() => setError(null), 4000);
+    return () => clearTimeout(timer);
+  }, [error]);
 
   // --- SHARE TARGET HANDLER (NEU) ---
   useEffect(() => {
@@ -193,10 +210,21 @@ export default function BingoExchangeApp() {
   useEffect(() => { if (senderName) localStorage.setItem('bingo_username', senderName); }, [senderName]);
 
   useEffect(() => {
-    const initAuth = async () => { try { await signInAnonymously(auth); } catch (e) { setError(`Login: ${e.code}`); } };
+    let active = true;
+    const initAuth = async () => {
+      try {
+        signInRef.current = signInAnonymously(auth);
+        await signInRef.current;
+      } catch (e) {
+        if (!active) return;
+        setConnectionError(`Anmeldung fehlgeschlagen (${e.code}).`);
+        setLoading(false);
+      }
+    };
     initAuth();
-    return onAuthStateChanged(auth, (u) => { if (u) setUser(u); });
-  }, []);
+    const unsubscribe = onAuthStateChanged(auth, (u) => { if (u) setUser(u); });
+    return () => { active = false; unsubscribe(); };
+  }, [attempt]);
 
   useEffect(() => {
     if (!user) return;
@@ -208,17 +236,22 @@ export default function BingoExchangeApp() {
             return a.claimed ? 1 : -1;
         });
         setLinks(linksData);
+        setConnectionError('');
         setLoading(false);
-    }, (err) => { setError("Verbindung unterbrochen"); setLoading(false); });
-  }, [user]);
+    }, (err) => {
+        console.error('Snapshot failed:', err);
+        setConnectionError(err.code === 'permission-denied' ? 'Kein Zugriff auf die Links. Dir fehlt die Berechtigung.' : 'Verbindung unterbrochen.');
+        setLoading(false);
+    });
+  }, [user, attempt]);
+
+  const handleRetry = () => {
+    setConnectionError('');
+    setLoading(true);
+    setAttempt((a) => a + 1);
+  };
 
   const filteredLinks = useMemo(() => showAll ? links : links.filter(l => !l.claimed), [links, showAll]);
-
-  const showSuccess = (msg) => {
-    setSuccessMsg(msg);
-    if (successTimeoutRef.current) clearTimeout(successTimeoutRef.current);
-    successTimeoutRef.current = setTimeout(() => setSuccessMsg(''), 2500);
-  };
 
   const copyToClipboard = (text) => {
     navigator.clipboard.writeText(text)
@@ -227,34 +260,42 @@ export default function BingoExchangeApp() {
   };
 
   const handleAddLink = async () => {
-    setError('');
-    if (!senderName.trim()) return setError('Name fehlt!');
+    if (submittingRef.current) return;
+    setError(null);
+    if (!senderName.trim()) return showError('Name fehlt!');
     
-    // Smart Parsing Regex
-    const urlMatch = inputText.match(/(https:\/\/bingocash\.onelink\.me\/[^\s]+)/);
-    
-    if (!urlMatch) return setError('Kein gültiger Bingo-Link!');
-    
-    const url = urlMatch[0];
-    const note = inputText.replace(url, '').trim(); 
+    if (!parsedLink) return showError('Kein gültiger Bingo-Link!');
+    if (!user && connectionError) return showError('Noch nicht angemeldet.');
+    // addDoc wird offline nie fertig
+    if (navigator.onLine === false) return showError('Keine Internetverbindung.');
 
+    submittingRef.current = true;
+    setSubmitting(true);
     try {
+      // Das Formular ist sofort da, die Anmeldung läuft evtl. noch
+      if (!user) await signInRef.current;
       await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'bingo_links'), {
-        url, note, sender: senderName, createdAt: serverTimestamp(), claimed: false, clicks: 0
+        url: parsedLink.url, note: parsedLink.note, sender: senderName.trim(), createdAt: serverTimestamp(), claimed: false, clicks: 0
       });
       setInputText('');
       setView('list');
       showSuccess('Gepostet!');
-    } catch (err) { setError('Fehler beim Senden.'); }
+    } catch (err) {
+      console.error('Add failed:', err);
+      showError('Fehler beim Senden.');
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
   };
 
   const handleToggleClaim = async (id, currentStatus) => {
-    try { await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'bingo_links', id), { claimed: !currentStatus }); } catch (err) { console.error('Toggle failed:', err); }
+    try { await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'bingo_links', id), { claimed: !currentStatus }); } catch (err) { console.error('Toggle failed:', err); showError('Ändern fehlgeschlagen.'); }
   };
 
   const handleDelete = async (id) => {
     if(window.confirm("Löschen?")) {
-        try { await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'bingo_links', id)); } catch (err) { console.error('Delete failed:', err); }
+        try { await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'bingo_links', id)); } catch (err) { console.error('Delete failed:', err); showError('Löschen fehlgeschlagen.'); }
     }
   };
 
@@ -265,10 +306,6 @@ export default function BingoExchangeApp() {
   return (
     <div className="min-h-screen font-sans text-slate-100 pb-24 relative overflow-x-hidden">
       <Background />
-      <style>{`
-        @keyframes pulse-slow { 0%, 100% { opacity: 0.4; } 50% { opacity: 0.7; } }
-        .animate-pulse-slow { animation: pulse-slow 4s ease-in-out infinite; }
-      `}</style>
       
       {/* HEADER */}
       <header className="bg-slate-950/80 backdrop-blur-md border-b border-white/5 p-4 sticky top-0 z-30">
@@ -276,7 +313,7 @@ export default function BingoExchangeApp() {
           <div className="relative group shrink-0 cursor-pointer" onClick={() => window.scrollTo({top: 0, behavior: 'smooth'})}>
              <div className="bg-gradient-to-br from-purple-500 via-pink-500 to-indigo-500 p-0.5 rounded-[18px] shadow-lg shadow-purple-500/20">
                 <div className="w-[120px] h-[64px] rounded-[16px] overflow-hidden bg-slate-900">
-                    <img src="/hero.jpg" alt="Logo" style={{ width: '100%', height: '100%', objectFit: 'cover', objectPosition: 'top center' }} onError={(e) => e.target.style.display = 'none'} />
+                    <img src="/hero.webp" alt="Logo" style={{ width: '100%', height: '100%', objectFit: 'cover', objectPosition: 'top center' }} onError={(e) => e.target.style.display = 'none'} />
                 </div>
              </div>
              <div className="absolute -bottom-2 -right-2 bg-slate-950 text-yellow-400 p-1.5 rounded-xl border border-slate-800 shadow-xl">
@@ -294,14 +331,21 @@ export default function BingoExchangeApp() {
 
       {/* TOASTS */}
       <div className="max-w-md mx-auto px-4 mt-4 space-y-2 fixed top-32 left-0 right-0 z-40 pointer-events-none">
-        {error && <div className="bg-red-500/90 backdrop-blur text-white p-3 rounded-xl text-sm shadow-xl flex items-center gap-2 animate-bounce"><ShieldAlert size={18} /> {error}</div>}
-        {successMsg && <div className="bg-emerald-500/90 backdrop-blur text-white p-3 rounded-xl text-sm shadow-xl flex items-center gap-2 justify-center font-bold animate-fade-in-up"><CheckCircle size={18} /> {successMsg}</div>}
+        {error && <div className="bg-red-500/90 backdrop-blur text-white p-3 rounded-xl text-sm shadow-xl flex items-center gap-2 animate-bounce"><ShieldAlert size={18} /> {error.msg}</div>}
+        {success && <div className="bg-emerald-500/90 backdrop-blur text-white p-3 rounded-xl text-sm shadow-xl flex items-center gap-2 justify-center font-bold animate-fade-in-up"><CheckCircle size={18} /> {success.msg}</div>}
       </div>
 
       <main className="max-w-md mx-auto p-4 pt-6">
         
+        {connectionError && (
+        <div role="alert" className="mb-6 p-4 rounded-2xl border border-red-500/30 bg-red-500/10 backdrop-blur-xl flex flex-col items-center gap-3 text-center animate-fade-in-up">
+            <p className="text-sm text-red-200 font-medium flex items-center gap-2"><ShieldAlert size={18} className="shrink-0" /> {connectionError}</p>
+            <button onClick={handleRetry} className="py-2 px-4 bg-slate-800 text-slate-300 rounded-xl text-xs font-bold hover:bg-slate-700 transition-colors">Erneut versuchen</button>
+        </div>
+        )}
+
         {/* ADD VIEW */}
-        {view === 'add' && user && (
+        {view === 'add' && (
         <div className="bg-slate-900/80 backdrop-blur-xl p-6 rounded-3xl border border-white/10 animate-fade-in-up mb-6 shadow-2xl relative overflow-hidden">
             <div className="absolute top-0 inset-x-0 h-px bg-gradient-to-r from-transparent via-white/20 to-transparent" />
             <h2 className="text-lg font-bold mb-6 text-white flex items-center gap-2"><Zap className="text-yellow-400 fill-yellow-400" size={20} /> Neuen Drop teilen</h2>
@@ -311,16 +355,21 @@ export default function BingoExchangeApp() {
                     <label className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2 block">Dein Name</label>
                     <div className="relative">
                         <User size={18} className="absolute left-4 top-3.5 text-slate-500" />
-                        <input type="text" value={senderName} onChange={(e) => setSenderName(e.target.value)} placeholder="Gamer Tag" className="w-full pl-11 pr-4 py-3 bg-black/20 border border-white/10 rounded-xl focus:border-purple-500 focus:ring-1 focus:ring-purple-500 outline-none text-white placeholder-slate-600 transition-all" />
+                        <input type="text" disabled={submitting} value={senderName} onChange={(e) => setSenderName(e.target.value)} placeholder="Gamer Tag" className="w-full pl-11 pr-4 py-3 bg-black/20 border border-white/10 rounded-xl focus:border-purple-500 focus:ring-1 focus:ring-purple-500 outline-none text-white placeholder-slate-600 transition-all disabled:opacity-50" />
                     </div>
                 </div>
                 <div>
                     <label className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2 block">Inhalt</label>
-                    <textarea value={inputText} onChange={(e) => setInputText(e.target.value)} placeholder="Paste alles hier rein... Link + Nachricht" className="w-full p-4 bg-black/20 border border-white/10 rounded-xl focus:border-purple-500 focus:ring-1 focus:ring-purple-500 outline-none text-white placeholder-slate-600 h-32 text-sm resize-none transition-all" />
+                    <textarea disabled={submitting} value={inputText} onChange={(e) => setInputText(e.target.value)} placeholder="Paste alles hier rein... Link + Nachricht" className="w-full p-4 bg-black/20 border border-white/10 rounded-xl focus:border-purple-500 focus:ring-1 focus:ring-purple-500 outline-none text-white placeholder-slate-600 h-32 text-sm resize-none transition-all disabled:opacity-50" />
+                    {inputText.trim() && (parsedLink ? (
+                        <p className="mt-2 text-xs text-emerald-400 flex items-center gap-2 min-w-0"><CheckCircle size={14} className="shrink-0" /> <span className="truncate">Link erkannt: {parsedLink.url.replace('https://', '')}</span></p>
+                    ) : (
+                        <p className="mt-2 text-xs text-amber-400 flex items-center gap-2"><ShieldAlert size={14} className="shrink-0" /> Noch kein Bingo-Link gefunden</p>
+                    ))}
                 </div>
                 <div className="flex gap-3 pt-2">
                     <button onClick={() => setView('list')} className="flex-1 py-3 px-4 bg-slate-800 text-slate-300 rounded-xl font-bold hover:bg-slate-700 transition-colors">Zurück</button>
-                    <button onClick={handleAddLink} className="flex-1 py-3 px-4 bg-gradient-to-r from-purple-600 to-pink-600 text-white rounded-xl font-bold shadow-lg shadow-purple-900/40 hover:brightness-110 active:scale-95 transition-all">Posten</button>
+                    <button onClick={handleAddLink} disabled={submitting} className="flex-1 py-3 px-4 bg-gradient-to-r from-purple-600 to-pink-600 text-white rounded-xl font-bold shadow-lg shadow-purple-900/40 hover:brightness-110 active:scale-95 transition-all disabled:opacity-60 disabled:cursor-not-allowed">{submitting ? 'Sendet…' : 'Posten'}</button>
                 </div>
             </div>
         </div>
@@ -336,14 +385,14 @@ export default function BingoExchangeApp() {
                         <span className="text-xs text-slate-400 font-bold uppercase tracking-wider">{filteredLinks.length} {showAll ? 'Total' : 'Offen'}</span>
                     </div>
                     <button onClick={() => setShowAll(!showAll)} className={`flex items-center gap-2 px-4 py-2 rounded-full text-xs font-bold border transition-all ${showAll ? 'bg-slate-800 text-slate-400 border-slate-700' : 'bg-purple-500/10 text-purple-300 border-purple-500/30'}`}>
-                        <Filter size={14} /> {showAll ? 'Alle zeigen' : 'Nur Offene'}
+                        <Filter size={14} /> {showAll ? 'Nur Offene' : 'Alle zeigen'}
                     </button>
                 </div>
             )}
 
             <div className="space-y-4">
-                {loading && <><SkeletonCard /><SkeletonCard /></>}
-                {!loading && links.length === 0 && !error && (
+                {loading && links.length === 0 && <><SkeletonCard /><SkeletonCard /></>}
+                {!loading && links.length === 0 && !connectionError && (
                     <div className="text-center py-20 opacity-60 flex flex-col items-center animate-fade-in-up">
                         <div className="bg-slate-800/50 p-6 rounded-full mb-4 border border-white/5"><Sparkles size={40} className="text-purple-400" /></div>
                         <p className="text-slate-300 text-sm font-medium">Nichts los hier.</p>
